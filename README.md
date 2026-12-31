@@ -204,6 +204,37 @@ touched. The functions SoftHSM does not implement (for example
 `verifySignature()` and HashML-DSA) are tested with a small fake PKCS#11
 module in `test/fake_pkcs11/`, built with the C compiler when the tests run.
 
+Threads
+=======
+
+By default PyKCS11 keeps the Python GIL during the calls to the PKCS#11
+library: only one call runs at a time, and a slow call blocks all the
+Python threads. Load the library with `releaseGil=True` to let the other
+threads run, and to use the HSM from several threads in parallel:
+
+```python
+pkcs11 = PyKCS11.PyKCS11Lib()
+pkcs11.load(releaseGil=True)
+```
+
+- Use one session per thread. Sharing a session between threads gives
+  errors such as `CKR_OPERATION_ACTIVE`, with or without `releaseGil`.
+- Do not share a mechanism object between threads if the library writes in
+  its parameters, as some HSMs do with the IV of AES-GCM.
+- The PKCS#11 library must support calls from several threads.
+- Load the library after `os.fork()`, not before.
+- `unload()` waits for the end of the running calls.
+- All the `PyKCS11Lib` instances that load the same library use the same
+  value.
+
+It is useful with a network HSM, a smart card or slow operations such as RSA
+signatures: with SoftHSM, 8 threads make about 6 times more RSA-2048
+signatures. It is **not** useful for operations of a few microseconds, such
+as AES on short data with a software token: with many threads they get
+slower (about half the speed with 8 threads).
+
+See [samples/threads.py](samples/threads.py).
+
 Licence
 =======
 

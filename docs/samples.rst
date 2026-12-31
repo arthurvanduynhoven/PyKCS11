@@ -55,3 +55,8 @@ ML-KEM encapsulate & decapsulate
 """"""""""""""""""""""""""""""""
 
 .. literalinclude:: ../samples/mlkem.py
+
+Sign from several threads
+"""""""""""""""""""""""""
+
+.. literalinclude:: ../samples/threads.py
