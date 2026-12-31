@@ -4,6 +4,8 @@ History
 1.7.0 - unreleased
   - findObjects(): end the search when C_FindObjects() fails. The next
     search on the session failed with CKR_OPERATION_ACTIVE
+  - a call without a loaded library, or after unload(), raises
+    CKR_CRYPTOKI_NOT_INITIALIZED instead of crashing
 
 1.6.0 - Decembre 2026, Ludovic Rousseau
   - add ML-DSA and SLH-DSA mechanisms with context and hedging

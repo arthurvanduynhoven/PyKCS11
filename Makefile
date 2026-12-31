@@ -30,7 +30,7 @@ clean distclean:
 	rm -f test/*.pyc
 	find . -name .DS_Store -exec rm {} \;
 
-src/pykcs11.i: src/opensc/pkcs11.h src/pkcs11lib.h src/pykcs11string.h src/ck_attribute_smart.h
+src/pykcs11.i: src/opensc/pkcs11.h src/pkcs11lib.h src/module_state.h src/pykcs11string.h src/ck_attribute_smart.h
 	touch $@
 
 pypi: clean

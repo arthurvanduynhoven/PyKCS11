@@ -28,7 +28,9 @@
 	#pragma warning(disable: 4800 4244)
 #include <windows.h>
 #endif
+	#include <memory>
 	#include <vector>
+	#include "module_state.h"
 
 	using namespace std;
 
@@ -52,8 +54,12 @@ class CPKCS11Lib
 	CK_FLAGS m_InterfaceFlags;
 	CK_C_GetInterfaceList m_pC_GetInterfaceList;
 
+	// shared by the objects that use the same module
+	std::shared_ptr<CModuleState> m_state;
+
 	void LoadInterface();
 	void ResetInterface();
+	CK_RV Initialize();
 #endif
 
 public:

@@ -75,6 +75,43 @@ class TestUtil(unittest.TestCase):
         lib2 = PyKCS11.PyKCS11Lib()  # unload lib2
         self.assertEqual(len(self.pkcs11._loaded_libs), 0)
 
+    def assertNotInitialized(self, call, *args):  # pylint: disable=invalid-name
+        with self.assertRaises(PyKCS11.PyKCS11Error) as cm:
+            call(*args)
+        self.assertEqual(cm.exception.value, PyKCS11.CKR_CRYPTOKI_NOT_INITIALIZED)
+
+    def test_call_without_library(self):
+        # those calls crashed: there is no PKCS#11 function to call
+        self.assertNotInitialized(self.pkcs11.getSlotList)
+        self.assertNotInitialized(self.pkcs11.getInfo)
+        self.assertNotInitialized(self.pkcs11.openSession, 0)
+
+        self.pkcs11.load()
+        session = self.openSession(self.pkcs11)
+        self.pkcs11.unload()
+        self.assertNotInitialized(self.pkcs11.getSlotList)
+        self.assertNotInitialized(self.pkcs11.waitForSlotEvent)
+        self.assertNotInitialized(session.getSessionInfo)
+        self.assertNotInitialized(session.closeSession)
+
+        # the same instance can load the library again
+        self.pkcs11.load()
+        self.pkcs11.getSlotList()
+
+    def test_call_after_last_unload(self):
+        lib1 = PyKCS11.PyKCS11Lib().load()
+        lib2 = PyKCS11.PyKCS11Lib().load()
+        session = self.openSession(lib1)
+        lib1.unload()
+        # still loaded by lib2
+        session.getSessionInfo()
+        lib2.unload()
+        self.assertNotInitialized(session.getSessionInfo)
+
+        # loaded again by another instance: the old one stays unusable
+        self.pkcs11.load()
+        self.assertNotInitialized(session.getSessionInfo)
+
     def test_invalid_load(self):
         # Library not found
         lib = "nolib"

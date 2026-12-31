@@ -22,7 +22,8 @@
 
 CPKCS11Lib::CPKCS11Lib(void):
 m_hLib(0),
-m_pFunc(NULL)
+m_pFunc(NULL),
+m_state(std::make_shared<CModuleState>())
 {
 	ResetInterface();
 }
@@ -83,6 +84,10 @@ void CPKCS11Lib::LoadInterface()
 CK_RV CPKCS11Lib::Load(const char* szLib)
 {
 	CK_RV rv;
+
+	// not the state of a previous module: other objects may still use it
+	m_state = std::make_shared<CModuleState>();
+
 	SYS_dyn_LoadLibrary((void**)&m_hLib, szLib);
 	if (!m_hLib)
 		return -1;
@@ -104,22 +109,28 @@ CK_RV CPKCS11Lib::Load(const char* szLib)
 	// optional PKCS#11 3.x interface, for the 3.x functions only
 	LoadInterface();
 
-	rv = C_Initialize();
+	rv = Initialize();
 	if (CKR_OK != rv  && CKR_CRYPTOKI_ALREADY_INITIALIZED != rv)
 		return rv;
 
+	m_state->Open();
 	return CKR_OK;
 }
 
 bool CPKCS11Lib::Unload()
 {
 	bool bRes = false;
+
+	m_state->Close();
 	if (m_hLib && m_pFunc)
-		C_Finalize();
+		m_pFunc->C_Finalize(NULL);
 	if (m_hLib)
 	{
 		bRes = true;
-		SYS_dyn_CloseLibrary((void**)&m_hLib);
+		// C_Finalize ends C_WaitForSlotEvent, but the other thread may
+		// still run code of the module: keep it in memory in that case
+		if (!m_state->IsWaitingForSlot())
+			SYS_dyn_CloseLibrary((void**)&m_hLib);
 	}
 	m_hLib = 0;
 	m_pFunc = NULL;
@@ -137,11 +148,13 @@ void CPKCS11Lib::Duplicate(CPKCS11Lib *ref)
     m_InterfaceVersion = ref->m_InterfaceVersion;
     m_InterfaceFlags = ref->m_InterfaceFlags;
     m_pC_GetInterfaceList = ref->m_pC_GetInterfaceList;
+    m_state = ref->m_state;
 }
 
 CK_RV CPKCS11Lib::GetInterfaceVersion(CK_VERSION* pVersion)
 {
-	if (!m_pFunc30)
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered() || !m_pFunc30)
 		return CKR_FUNCTION_NOT_SUPPORTED;
 	if (!pVersion)
 		return CKR_ARGUMENTS_BAD;
@@ -159,7 +172,9 @@ CK_RV CPKCS11Lib::C_GetInterfaceList(
 	interfaceNames.clear();
 	interfaceVersions.clear();
 	interfaceFlags.clear();
-	if (!m_pC_GetInterfaceList)
+
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered() || !m_pC_GetInterfaceList)
 		return CKR_FUNCTION_NOT_SUPPORTED;
 
 	CK_ULONG ulCount = 0;
@@ -197,7 +212,7 @@ CK_RV CPKCS11Lib::C_GetInterfaceList(
 	return rv;
 }
 
-CK_RV CPKCS11Lib::C_Initialize()
+CK_RV CPKCS11Lib::Initialize()
 {
 	CK_RV rv;
     CK_C_INITIALIZE_ARGS args = {
@@ -213,8 +228,21 @@ CK_RV CPKCS11Lib::C_Initialize()
 	return rv;
 }
 
+CK_RV CPKCS11Lib::C_Initialize()
+{
+	CCallGuard guard(m_state, CCallGuard::EXCLUSIVE_CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
+	return Initialize();
+}
+
 CK_RV CPKCS11Lib::C_Finalize()
 {
+	CCallGuard guard(m_state, CCallGuard::EXCLUSIVE_CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_Finalize(NULL);
 
@@ -223,11 +251,12 @@ CK_RV CPKCS11Lib::C_Finalize()
 
 CK_RV CPKCS11Lib::C_GetInfo(CK_INFO* pInfo)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
-	if (!m_pFunc)
-		rv = CKR_CRYPTOKI_NOT_INITIALIZED;
-	else
-		rv = m_pFunc->C_GetInfo(pInfo);
+	rv = m_pFunc->C_GetInfo(pInfo);
 	return rv;
 }
 
@@ -235,6 +264,10 @@ CK_RV CPKCS11Lib::C_GetSlotList(
 	unsigned char tokenPresent,
 	vector<unsigned long>& slotList)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 
 	CK_ULONG i;
@@ -260,6 +293,10 @@ CK_RV CPKCS11Lib::C_GetSlotInfo(
 	CK_SLOT_ID slotID,
 	CK_SLOT_INFO* pInfo)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_GetSlotInfo(slotID, pInfo);
 	return rv;
@@ -269,6 +306,10 @@ CK_RV CPKCS11Lib::C_GetTokenInfo (
 	CK_SLOT_ID slotID,
 	CK_TOKEN_INFO* pInfo)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_GetTokenInfo(slotID, pInfo);
 	return rv;
@@ -279,6 +320,10 @@ CK_RV CPKCS11Lib::C_InitToken(
 	vector<unsigned char> pin,
 	const char* pLabel)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulPinLen = 0;
 	CK_BYTE* pPin = Vector2Buffer(pin, ulPinLen);
@@ -291,6 +336,10 @@ CK_RV CPKCS11Lib::C_InitPIN(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> pin)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulPinLen = 0;
 	CK_BYTE* pPin = Vector2Buffer(pin, ulPinLen);
@@ -303,6 +352,10 @@ CK_RV CPKCS11Lib::C_SetPIN(
 	vector<unsigned char> OldPin,
 	vector<unsigned char> NewPin)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulOldLen = 0;
 	CK_BYTE* pOldPin = Vector2Buffer(OldPin, ulOldLen);
@@ -319,6 +372,10 @@ CK_RV CPKCS11Lib::C_OpenSession(
 	CK_FLAGS flags,
 	CK_SESSION_HANDLE& outhSession)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_OpenSession(slotID, flags, NULL, NULL, &outhSession);
 	return rv;
@@ -327,6 +384,10 @@ CK_RV CPKCS11Lib::C_OpenSession(
 CK_RV CPKCS11Lib::C_CloseSession(
 	CK_SESSION_HANDLE hSession)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_CloseSession(hSession);
 	return rv;
@@ -335,6 +396,10 @@ CK_RV CPKCS11Lib::C_CloseSession(
 CK_RV CPKCS11Lib::C_CloseAllSessions(
 	CK_SLOT_ID slotID)
 {
+	CCallGuard guard(m_state, CCallGuard::EXCLUSIVE_CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_CloseAllSessions(slotID);
 	return rv;
@@ -344,6 +409,10 @@ CK_RV CPKCS11Lib::C_GetSessionInfo(
 	CK_SESSION_HANDLE hSession,
 	CK_SESSION_INFO* pInfo)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_GetSessionInfo(hSession, pInfo);
 	return rv;
@@ -354,6 +423,10 @@ CK_RV CPKCS11Lib::C_Login(
 	CK_USER_TYPE userType,
 	vector<unsigned char> pin)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulPinLen = 0;
 	CK_BYTE* pPin = Vector2Buffer(pin, ulPinLen);
@@ -364,6 +437,10 @@ CK_RV CPKCS11Lib::C_Login(
 CK_RV CPKCS11Lib::C_Logout(
 	CK_SESSION_HANDLE hSession)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_Logout(hSession);
 	return rv;
@@ -374,6 +451,10 @@ CK_RV CPKCS11Lib::C_CreateObject(
 	vector<CK_ATTRIBUTE_SMART> Template,
 	CK_OBJECT_HANDLE& outhObject)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulCount = 0;
 	CK_OBJECT_HANDLE hObj = static_cast<CK_OBJECT_HANDLE>(outhObject);
@@ -391,6 +472,10 @@ CK_RV CPKCS11Lib::C_DestroyObject(
 	CK_SESSION_HANDLE hSession,
 	CK_OBJECT_HANDLE hObject)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_DestroyObject(hSession, (CK_OBJECT_HANDLE)hObject);
 	return rv;
@@ -401,6 +486,10 @@ CK_RV CPKCS11Lib::C_GetObjectSize(
 	CK_OBJECT_HANDLE hObject,
 	CK_ULONG* pulSize)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_GetObjectSize(hSession, (CK_OBJECT_HANDLE)hObject, pulSize);
 	return rv;
@@ -411,6 +500,10 @@ CK_RV CPKCS11Lib::C_GetAttributeValue (
 	CK_OBJECT_HANDLE hObject,
 	vector<CK_ATTRIBUTE_SMART> &Template)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulCount = 0, i;
 	CK_ATTRIBUTE * pTemplate = AttrVector2Template(Template, ulCount);
@@ -437,6 +530,10 @@ CK_RV CPKCS11Lib::C_SetAttributeValue(
 	CK_OBJECT_HANDLE hObject,
 	vector<CK_ATTRIBUTE_SMART> Template)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulCount = 0;
 	CK_ATTRIBUTE * pTemplate = AttrVector2Template(Template, ulCount);
@@ -452,6 +549,10 @@ CK_RV CPKCS11Lib::C_FindObjectsInit(
 	CK_SESSION_HANDLE hSession,
 	vector<CK_ATTRIBUTE_SMART> &Template)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulCount = 0;
 	CK_ATTRIBUTE * pTemplate = AttrVector2Template(Template, ulCount);
@@ -465,6 +566,10 @@ CK_RV CPKCS11Lib::C_FindObjects(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned long>& objectList)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG i;
 	if (!objectList.size())
@@ -487,6 +592,10 @@ CK_RV CPKCS11Lib::C_FindObjects(
 CK_RV CPKCS11Lib::C_FindObjectsFinal(
 	CK_SESSION_HANDLE hSession)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_FindObjectsFinal(hSession);
 	return rv;
@@ -497,6 +606,10 @@ CK_RV CPKCS11Lib::C_EncryptInit(
 	CK_MECHANISM* pMechanism,
 	CK_OBJECT_HANDLE hKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_EncryptInit(hSession, pMechanism, (CK_OBJECT_HANDLE)hKey);
 	return rv;
@@ -507,6 +620,10 @@ CK_RV CPKCS11Lib::C_Encrypt(
 	vector<unsigned char> inData,
 	vector<unsigned char> &outEncryptedData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 
 	if (!inData.size())
@@ -534,6 +651,10 @@ CK_RV CPKCS11Lib::C_EncryptUpdate(
 	vector<unsigned char> inData,
 	vector<unsigned char> &outEncryptedData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 
 	if (!inData.size())
@@ -564,6 +685,10 @@ CK_RV CPKCS11Lib::C_EncryptFinal(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> &outEncryptedData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulOutDataLen = 0;
 
@@ -589,6 +714,10 @@ CK_RV CPKCS11Lib::C_DecryptInit(
 	CK_MECHANISM* pMechanism,
 	CK_OBJECT_HANDLE hKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_DecryptInit(hSession, pMechanism, (CK_OBJECT_HANDLE)hKey);
 	return rv;
@@ -599,6 +728,10 @@ CK_RV CPKCS11Lib::C_Decrypt(
 	vector<unsigned char> inEncryptedData,
 	vector<unsigned char> &outData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inEncryptedData.size())
 		return CKR_ARGUMENTS_BAD;
@@ -625,6 +758,10 @@ CK_RV CPKCS11Lib::C_DecryptUpdate(
 	vector<unsigned char> inEncryptedData,
 	vector<unsigned char> &outData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 
 	if (!inEncryptedData.size())
@@ -654,6 +791,10 @@ CK_RV CPKCS11Lib::C_DecryptFinal(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> &outData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulOutDataLen = 0;
 
@@ -675,6 +816,10 @@ CK_RV CPKCS11Lib::C_DigestInit(
 	CK_SESSION_HANDLE hSession,
 	CK_MECHANISM* pMechanism)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_DigestInit(hSession, pMechanism);
 	return rv;
@@ -685,6 +830,10 @@ CK_RV CPKCS11Lib::C_Digest(
 	vector<unsigned char> inData,
 	vector<unsigned char> &outDigest)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inData.size())
 		return CKR_ARGUMENTS_BAD;
@@ -710,6 +859,10 @@ CK_RV CPKCS11Lib::C_DigestUpdate(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> inData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inData.size())
 		return CKR_ARGUMENTS_BAD;
@@ -727,6 +880,10 @@ CK_RV CPKCS11Lib::C_DigestKey (
 	CK_SESSION_HANDLE hSession,
 	CK_OBJECT_HANDLE hKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_DigestKey(hSession, (CK_OBJECT_HANDLE)hKey);
 	return rv;
@@ -736,6 +893,10 @@ CK_RV CPKCS11Lib::C_DigestFinal(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> &outDigest)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulOutDataLen = 0;
 	CK_BYTE* pOutData = Vector2Buffer(outDigest, ulOutDataLen);
@@ -754,6 +915,10 @@ CK_RV CPKCS11Lib::C_SignInit(
 	CK_MECHANISM* pMechanism,
 	CK_OBJECT_HANDLE hKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_SignInit(hSession, pMechanism, (CK_OBJECT_HANDLE)hKey);
 	return rv;
@@ -764,6 +929,10 @@ CK_RV CPKCS11Lib::C_Sign(
 	vector<unsigned char> inData,
 	vector<unsigned char> &outSignature)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inData.size())
 		return CKR_ARGUMENTS_BAD;
@@ -789,6 +958,10 @@ CK_RV CPKCS11Lib::C_SignUpdate(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> inData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inData.size())
 		return CKR_ARGUMENTS_BAD;
@@ -806,6 +979,10 @@ CK_RV CPKCS11Lib::C_SignFinal (
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> &outSignature)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulOutDataLen = 0;
 	CK_BYTE* pOutData = Vector2Buffer(outSignature, ulOutDataLen);
@@ -824,6 +1001,10 @@ CK_RV CPKCS11Lib::C_VerifyInit (
 	CK_MECHANISM* pMechanism,
 	CK_OBJECT_HANDLE hKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	rv = m_pFunc->C_VerifyInit(hSession, pMechanism, (CK_OBJECT_HANDLE)hKey);
 	return rv;
@@ -834,6 +1015,10 @@ CK_RV CPKCS11Lib::C_Verify(
 	vector<unsigned char> inData,
 	vector<unsigned char> inSignature)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inData.size())
 		return CKR_ARGUMENTS_BAD;
@@ -859,6 +1044,10 @@ CK_RV CPKCS11Lib::C_VerifyUpdate(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> inData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inData.size())
 		return CKR_ARGUMENTS_BAD;
@@ -877,6 +1066,10 @@ CK_RV CPKCS11Lib::C_VerifyFinal(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> inSignature)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!inSignature.size())
 		return CKR_ARGUMENTS_BAD;
@@ -897,6 +1090,10 @@ CK_RV CPKCS11Lib::C_GenerateKey(
 	vector<CK_ATTRIBUTE_SMART> Template,
 	CK_OBJECT_HANDLE& outhKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulCount = 0;
 	CK_OBJECT_HANDLE hKey = static_cast<CK_OBJECT_HANDLE>(outhKey);
@@ -918,6 +1115,10 @@ CK_RV CPKCS11Lib::C_GenerateKeyPair(
 	CK_OBJECT_HANDLE& outhPublicKey,
 	CK_OBJECT_HANDLE& outhPrivateKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulPublicKeyAttributeCount = 0, ulPrivateKeyAttributeCount = 0;
 	CK_OBJECT_HANDLE hPublicKey = static_cast<CK_OBJECT_HANDLE>(outhPublicKey);
@@ -948,6 +1149,10 @@ CK_RV CPKCS11Lib::C_WrapKey(
 	CK_OBJECT_HANDLE hKey,
 	vector<unsigned char> &WrappedKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulOutDataLen = 0;
 	CK_BYTE* pOutData = Vector2Buffer(WrappedKey, ulOutDataLen);
@@ -971,6 +1176,10 @@ CK_RV CPKCS11Lib::C_UnwrapKey(
 	vector<CK_ATTRIBUTE_SMART> Template,
 	CK_OBJECT_HANDLE& outhKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_OBJECT_HANDLE hKey = static_cast<CK_OBJECT_HANDLE>(outhKey);
 	if (!WrappedKey.size())
@@ -1005,6 +1214,10 @@ CK_RV CPKCS11Lib::C_DeriveKey(
 		vector<CK_ATTRIBUTE_SMART> Template,
 		CK_OBJECT_HANDLE & outKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_OBJECT_HANDLE hKey = static_cast<CK_OBJECT_HANDLE>(outKey);
 
@@ -1028,6 +1241,10 @@ CK_RV CPKCS11Lib::C_SeedRandom(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> Seed)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulInDataLen = 0;
 	CK_BYTE* pInData = Vector2Buffer(Seed, ulInDataLen);
@@ -1041,6 +1258,10 @@ CK_RV CPKCS11Lib::C_GenerateRandom(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> &RandomData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	CK_ULONG ulOutDataLen = 0;
 	CK_BYTE* pOutData = Vector2Buffer(RandomData, ulOutDataLen);
@@ -1056,8 +1277,15 @@ CK_RV CPKCS11Lib::C_WaitForSlotEvent(
 	CK_FLAGS flags,
 	unsigned long* pSlot)
 {
+	// read before entering: Unload() does not wait for this call and
+	// clears m_pFunc
+	CK_FUNCTION_LIST* pFunc = m_pFunc;
+	CCallGuard guard(m_state, CCallGuard::SLOT_WAIT);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
-	rv = m_pFunc->C_WaitForSlotEvent(flags, pSlot, NULL);
+	rv = pFunc->C_WaitForSlotEvent(flags, pSlot, NULL);
 	return rv;
 }
 
@@ -1065,6 +1293,10 @@ CK_RV CPKCS11Lib::C_GetMechanismList(
 	unsigned long slotID,
 	vector<unsigned long> &mechanismList)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 
 	CK_ULONG i;
@@ -1084,6 +1316,10 @@ CK_RV CPKCS11Lib::C_GetMechanismInfo(
 	unsigned long type,
 	CK_MECHANISM_INFO* pInfo)
 {
+	CCallGuard guard(m_state, CCallGuard::CALL);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 
 	rv = m_pFunc->C_GetMechanismInfo(slotID, type, pInfo);
@@ -1099,6 +1335,10 @@ CK_RV CPKCS11Lib::C_EncapsulateKey(
 	vector<unsigned char> &Ciphertext,
 	CK_OBJECT_HANDLE & outhKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_EncapsulateKey)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1132,6 +1372,10 @@ CK_RV CPKCS11Lib::C_DecapsulateKey(
 	vector<unsigned char> Ciphertext,
 	CK_OBJECT_HANDLE & outhKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_DecapsulateKey)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1163,6 +1407,10 @@ CK_RV CPKCS11Lib::C_VerifySignatureInit(
 	CK_OBJECT_HANDLE hKey,
 	vector<unsigned char> inSignature)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_VerifySignatureInit)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1184,6 +1432,10 @@ CK_RV CPKCS11Lib::C_VerifySignature(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> inData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_VerifySignature)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1204,6 +1456,10 @@ CK_RV CPKCS11Lib::C_VerifySignatureUpdate(
 	CK_SESSION_HANDLE hSession,
 	vector<unsigned char> inData)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_VerifySignatureUpdate)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1222,6 +1478,10 @@ CK_RV CPKCS11Lib::C_VerifySignatureUpdate(
 
 CK_RV CPKCS11Lib::C_VerifySignatureFinal(CK_SESSION_HANDLE hSession)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	if (!m_pFunc32 || !m_pFunc32->C_VerifySignatureFinal)
 		return CKR_FUNCTION_NOT_SUPPORTED;
 	return m_pFunc32->C_VerifySignatureFinal(hSession);
@@ -1235,6 +1495,10 @@ CK_RV CPKCS11Lib::C_WrapKeyAuthenticated(
 	vector<unsigned char> AssociatedData,
 	vector<unsigned char> &WrappedKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_WrapKeyAuthenticated)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1267,6 +1531,10 @@ CK_RV CPKCS11Lib::C_UnwrapKeyAuthenticated(
 	vector<unsigned char> AssociatedData,
 	CK_OBJECT_HANDLE & outhKey)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_UnwrapKeyAuthenticated)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1303,6 +1571,10 @@ CK_RV CPKCS11Lib::C_GetSessionValidationFlags(
 	unsigned long type,
 	unsigned long* pFlags)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc32 || !m_pFunc32->C_GetSessionValidationFlags)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1323,6 +1595,10 @@ CK_RV CPKCS11Lib::C_LoginUser(
 	vector<unsigned char> pin,
 	vector<unsigned char> username)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	CK_RV rv;
 	if (!m_pFunc30 || !m_pFunc30->C_LoginUser)
 		return CKR_FUNCTION_NOT_SUPPORTED;
@@ -1347,6 +1623,10 @@ CK_RV CPKCS11Lib::C_SessionCancel(
 	CK_SESSION_HANDLE hSession,
 	unsigned long flags)
 {
+	CCallGuard guard(m_state, hSession);
+	if (!guard.Entered())
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
 	if (!m_pFunc30 || !m_pFunc30->C_SessionCancel)
 		return CKR_FUNCTION_NOT_SUPPORTED;
 	return m_pFunc30->C_SessionCancel(hSession, (CK_FLAGS)flags);

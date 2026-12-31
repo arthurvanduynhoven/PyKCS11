@@ -36,6 +36,7 @@ if path.exists("/usr/local"):
 source_files = [
     "src/ck_attribute_smart.cpp",
     "src/pkcs11lib.cpp",
+    "src/module_state.cpp",
     "src/pykcs11string.cpp",
     "src/utility.cpp",
     "src/pykcs11.i",
