@@ -2684,20 +2684,23 @@ class Session:
             raise PyKCS11Error(rv)
 
         res = []
-        while True:
-            rv = self.lib.C_FindObjects(self.session, result)
-            if rv != CKR_OK:
-                raise PyKCS11Error(rv)
-            for x in result:
-                # make a copy of the handle: the original value get
-                # corrupted (!!)
-                a = CK_OBJECT_HANDLE(self)
-                a.assign(x)
-                res.append(a)
-            if len(result) == 0:
-                break
-
-        rv = self.lib.C_FindObjectsFinal(self.session)
+        try:
+            while True:
+                rv = self.lib.C_FindObjects(self.session, result)
+                if rv != CKR_OK:
+                    raise PyKCS11Error(rv)
+                for x in result:
+                    # make a copy of the handle: the original value get
+                    # corrupted (!!)
+                    a = CK_OBJECT_HANDLE(self)
+                    a.assign(x)
+                    res.append(a)
+                if len(result) == 0:
+                    break
+        finally:
+            # also after an error: the search would stay active and block
+            # the next one on this session
+            rv = self.lib.C_FindObjectsFinal(self.session)
         if rv != CKR_OK:
             raise PyKCS11Error(rv)
         return res

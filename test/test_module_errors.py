@@ -114,5 +114,17 @@ class TestModuleErrors(FakeModuleTestCase):
             PyKCS11.Session(self.pkcs11, handle(1))
 
 
+class TestFindObjectsError(FakeModuleTestCase):
+    variant = "find_fails"
+
+    def test_search_is_ended(self):
+        # the second search failed with CKR_OPERATION_ACTIVE when the
+        # first one was not ended with C_FindObjectsFinal
+        for _ in range(2):
+            with self.assertRaises(PyKCS11.PyKCS11Error) as cm:
+                self.session.findObjects()
+            self.assertEqual(cm.exception.value, PyKCS11.CKR_DEVICE_ERROR)
+
+
 if __name__ == "__main__":
     unittest.main()

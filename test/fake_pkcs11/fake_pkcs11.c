@@ -18,7 +18,10 @@
  *   with fake_pkcs11_last_call();
  * - how PyKCS11 generates and uses stateful hash-based signature keys
  *   (HSS, XMSS, XMSS^MT: C_GenerateKeyPair, C_GetAttributeValue and
- *   C_Sign), read with fake_pkcs11_last_stateful().
+ *   C_Sign), read with fake_pkcs11_last_stateful();
+ * - how PyKCS11 ends an object search that fails (FAKE_FIND_FAILS):
+ *   C_FindObjects always fails, and a search stays active until
+ *   C_FindObjectsFinal.
  *
  * Functions that are not implemented return CKR_FUNCTION_NOT_SUPPORTED.
  *
@@ -189,6 +192,42 @@ static CK_RV impl_CloseAllSessions(CK_SLOT_ID slotID)
 		return CKR_SLOT_ID_INVALID;
 	return CKR_OK;
 }
+
+#ifdef FAKE_FIND_FAILS
+static int find_active = 0;
+
+static CK_RV impl_FindObjectsInit(CK_SESSION_HANDLE hSession,
+	CK_ATTRIBUTE *pTemplate, CK_ULONG ulCount)
+{
+	(void)hSession;
+	(void)pTemplate;
+	(void)ulCount;
+	if (find_active)
+		return CKR_OPERATION_ACTIVE;
+	find_active = 1;
+	return CKR_OK;
+}
+
+static CK_RV impl_FindObjects(CK_SESSION_HANDLE hSession,
+	CK_OBJECT_HANDLE *phObject, CK_ULONG ulMaxObjectCount,
+	CK_ULONG *pulObjectCount)
+{
+	(void)hSession;
+	(void)phObject;
+	(void)ulMaxObjectCount;
+	(void)pulObjectCount;
+	return find_active ? CKR_DEVICE_ERROR : CKR_OPERATION_NOT_INITIALIZED;
+}
+
+static CK_RV impl_FindObjectsFinal(CK_SESSION_HANDLE hSession)
+{
+	(void)hSession;
+	if (!find_active)
+		return CKR_OPERATION_NOT_INITIALIZED;
+	find_active = 0;
+	return CKR_OK;
+}
+#endif
 
 /* Stateful hash-based signatures (HSS, XMSS, XMSS^MT). C_GenerateKeyPair
  * accepts CKM_HSS_KEY_PAIR_GEN, CKM_XMSS_KEY_PAIR_GEN and
@@ -1033,6 +1072,11 @@ static void init_lists(void)
 	SET_BOTH(Sign)
 	SET_BOTH(GenerateKeyPair)
 	SET_BOTH(GetAttributeValue)
+#ifdef FAKE_FIND_FAILS
+	list_240.C_FindObjectsInit = impl_FindObjectsInit;
+	list_240.C_FindObjects = impl_FindObjects;
+	list_240.C_FindObjectsFinal = impl_FindObjectsFinal;
+#endif
 	list_32.C_EncapsulateKey = calls_32_EncapsulateKey;
 	list_32.C_DecapsulateKey = calls_32_DecapsulateKey;
 	list_32.C_VerifySignatureInit = calls_32_VerifySignatureInit;

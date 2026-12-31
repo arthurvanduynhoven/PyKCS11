@@ -3,7 +3,7 @@ Build the fake PKCS#11 module used by the test suite.
 
 use:
     from fake_pkcs11.build import build_fake_module
-    path = build_fake_module("default")  # or "only_240", "interface_fails"
+    path = build_fake_module("default")  # or another name of VARIANTS
 
 The module is compiled once per variant and per test run into a temporary
 directory that is removed when the interpreter exits. A C compiler (``cc``
@@ -26,6 +26,7 @@ VARIANTS = {
     "default": [],
     "only_240": ["-DFAKE_ONLY_240"],
     "interface_fails": ["-DFAKE_INTERFACE_FAILS"],
+    "find_fails": ["-DFAKE_FIND_FAILS"],
 }
 
 _build_dir = None
@@ -41,7 +42,7 @@ def build_fake_module(variant="default"):
     """
     compile the fake module
 
-    :param variant: one of ``default``, ``only_240``, ``interface_fails``
+    :param variant: a name of ``VARIANTS``
     :type variant: string
     :return: absolute path of the shared library, or None if it cannot be
       built on this platform
