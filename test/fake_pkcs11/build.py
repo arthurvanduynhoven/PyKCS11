@@ -27,6 +27,7 @@ VARIANTS = {
     "only_240": ["-DFAKE_ONLY_240"],
     "interface_fails": ["-DFAKE_INTERFACE_FAILS"],
     "find_fails": ["-DFAKE_FIND_FAILS"],
+    "threads": ["-DFAKE_THREADS", "-pthread"],
 }
 
 _build_dir = None

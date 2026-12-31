@@ -1741,7 +1741,26 @@ typedef unsigned long CK_RV;
 #define CKZ_SALT_SPECIFIED 0x00000001UL
 
 
+// Release the GIL during the calls to the module, if asked for. The
+// arguments are already converted, and pkcs11lib.cpp does not use Python.
+//
+// PyEval_RestoreThread() is not called from a C++ destructor: before
+// Python 3.14 it ends the thread if Python is exiting, and ending a thread
+// in a destructor aborts the process with glibc.
+%exception {
+  PyThreadState *gil = arg1->GetReleaseGil() ? PyEval_SaveThread() : NULL;
+  $action
+  if (gil)
+    PyEval_RestoreThread(gil);
+}
+%exception CPKCS11Lib::CPKCS11Lib { $action }
+%exception CPKCS11Lib::~CPKCS11Lib { $action }
+%exception CPKCS11Lib::SetReleaseGil { $action }
+%exception CPKCS11Lib::GetReleaseGil { $action }
+
 %include "pkcs11lib.h"
+
+%exception;
 
 
 class CK_ATTRIBUTE_SMART

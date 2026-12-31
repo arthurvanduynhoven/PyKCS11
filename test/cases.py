@@ -29,6 +29,8 @@ class FakeModuleTestCase(unittest.TestCase):
     """a session on the fake PKCS#11 module, variant in ``variant``"""
 
     variant = "default"
+    # load() argument
+    releaseGil = None
 
     def setUp(self):
         path = build_fake_module(self.variant)
@@ -37,7 +39,7 @@ class FakeModuleTestCase(unittest.TestCase):
         # the test hooks of the module (fake_pkcs11_*)
         self.dll = ctypes.CDLL(path)
         self.pkcs11 = PyKCS11.PyKCS11Lib()
-        self.pkcs11.load(path)
+        self.pkcs11.load(path, releaseGil=self.releaseGil)
         self.session = self.pkcs11.openSession(1, PyKCS11.CKF_SERIAL_SESSION)
 
     def tearDown(self):
@@ -61,10 +63,12 @@ class TokenTestCase(unittest.TestCase):
 
     # mechanism names the test case needs, skipped if one is missing
     required_mechanisms = ()
+    # load() argument
+    releaseGil = None
 
     def setUp(self):
         self.pkcs11 = PyKCS11.PyKCS11Lib()
-        self.pkcs11.load()
+        self.pkcs11.load(releaseGil=self.releaseGil)
         self.slot = self.pkcs11.getSlotList(tokenPresent=True)[0]
         self.mechanisms = self.pkcs11.getMechanismList(self.slot)
         for mechanism in self.required_mechanisms:

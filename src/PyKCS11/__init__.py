@@ -28,6 +28,7 @@ import PyKCS11.LowLevel
 from .constants import *
 
 # special CKR[] values
+CKR[-5] = "Library already loaded with another releaseGil value"
 CKR[-4] = "C_GetFunctionList() not found"
 CKR[-3] = "Unknown format"
 CKR[-2] = "Unkown PKCS#11 type"
@@ -440,6 +441,8 @@ class PyKCS11Error(Exception):
     -1: error in load()
     -2: error in template or attribute
     -3: error in ckbytelist()
+    -4: C_GetFunctionList() not found in load()
+    -5: library already loaded with another releaseGil value in load()
     """
 
     def __init__(self, value, text=""):
@@ -486,7 +489,17 @@ class PyKCS11Lib:
             # unload the library
             self.unload()
 
-    def load(self, pkcs11dll_filename=None):
+    @property
+    def releaseGil(self):
+        """
+        True if other Python threads can run during the calls to the
+        loaded library, see :func:`load`
+
+        :type: bool
+        """
+        return self.pkcs11dll_filename is not None and self.lib.GetReleaseGil()
+
+    def load(self, pkcs11dll_filename=None, releaseGil=None):
         """
         load a PKCS#11 library
 
@@ -494,8 +507,40 @@ class PyKCS11Lib:
         :param pkcs11dll_filename: the library name.
           If this parameter is not set then the environment variable
           `PYKCS11LIB` is used instead
+        :type releaseGil: bool or None
+        :param releaseGil: `True` to release the Python GIL during every
+          call to the library, so that threads using **different sessions**
+          run in parallel. `False` to keep the GIL: a call blocks all the
+          Python threads. `None` (default) to use the value the library
+          is already loaded with, or `False`.
+
+          All the instances that load the same library share the value.
         :returns: a :class:`PyKCS11Lib` object
         :raises: :class:`PyKCS11Error` (-1): when the load fails
+        :raises: :class:`PyKCS11Error` (-5): when another instance loaded
+          the library with another value of `releaseGil`
+        :raises: :class:`PyKCS11Error` (CKR_CRYPTOKI_ALREADY_INITIALIZED):
+          when `releaseGil` is `True` and the library was initialized by
+          something else than PyKCS11 in this process
+
+        :note: rules with ``releaseGil=True``:
+
+          - Use one session per thread. A session shared by threads still
+            fails with errors such as `CKR_OPERATION_ACTIVE`: the calls of
+            :func:`Session.sign` and other methods are mixed.
+          - Do not share a mechanism object between threads if the library
+            writes in its parameters (the IV of :class:`AES_GCM_Mechanism`
+            with some HSMs).
+          - The library must support calls from several threads
+            (`CKF_OS_LOCKING_OK`).
+          - Do not `os.fork()` during a call. Load the library after the
+            fork.
+          - :func:`unload` waits for the end of the running calls, except
+            :func:`waitForSlotEvent`.
+
+          Very fast calls (a few microseconds) made by many threads are
+          slower: use it for a network HSM, a smart card, or slow
+          operations such as RSA signatures.
         """
         if pkcs11dll_filename is None:
             pkcs11dll_filename = os.getenv("PYKCS11LIB")
@@ -507,15 +552,19 @@ class PyKCS11Lib:
         with PyKCS11Lib._lock:
             if self.pkcs11dll_filename is not None:
                 self._unload_locked()  # unload the previous library
-                # if the instance was previously initialized,
-                # create a new low level library object for it
-                self.lib = PyKCS11.LowLevel.CPKCS11Lib()
+            # always use a new low level library object: another thread may
+            # still use the previous one
+            self.lib = PyKCS11.LowLevel.CPKCS11Lib()
 
             # if the lib is already in use: reuse it
             if pkcs11dll_filename in PyKCS11Lib._loaded_libs:
-                self.lib.Duplicate(PyKCS11Lib._loaded_libs[pkcs11dll_filename]["ref"])
+                ref = PyKCS11Lib._loaded_libs[pkcs11dll_filename]["ref"]
+                if releaseGil is not None and bool(releaseGil) != ref.GetReleaseGil():
+                    raise PyKCS11Error(-5, pkcs11dll_filename)
+                self.lib.Duplicate(ref)
             else:
                 # else load it
+                self.lib.SetReleaseGil(bool(releaseGil))
                 rv = self.lib.Load(pkcs11dll_filename)
                 if rv != CKR_OK:
                     raise PyKCS11Error(rv, pkcs11dll_filename)

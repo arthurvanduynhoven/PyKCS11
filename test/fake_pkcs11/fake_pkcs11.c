@@ -21,7 +21,9 @@
  *   C_Sign), read with fake_pkcs11_last_stateful();
  * - how PyKCS11 ends an object search that fails (FAKE_FIND_FAILS):
  *   C_FindObjects always fails, and a search stays active until
- *   C_FindObjectsFinal.
+ *   C_FindObjectsFinal;
+ * - what happens when several threads call the module (FAKE_THREADS): see
+ *   impl_GenerateRandom().
  *
  * Functions that are not implemented return CKR_FUNCTION_NOT_SUPPORTED.
  *
@@ -30,6 +32,11 @@
 
 #include <stddef.h>
 #include <string.h>
+
+#ifdef FAKE_THREADS
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #include "pkcs11.h"
 
@@ -58,9 +65,101 @@ static CK_RV impl_Initialize(void *pInitArgs)
 	return CKR_OK;
 }
 
+#ifdef FAKE_THREADS
+static pthread_mutex_t threads_mutex = PTHREAD_MUTEX_INITIALIZER;
+static CK_SESSION_HANDLE threads_last_session = 0;
+static int threads_expected = 2;
+static int threads_timeout_ms = 300;
+static int threads_inside = 0;
+static int threads_max_inside = 0;
+/* C_Finalize or C_CloseAllSessions was called during a C_GenerateRandom */
+static int threads_interrupted = 0;
+
+static void threads_check_interrupted(void)
+{
+	pthread_mutex_lock(&threads_mutex);
+	if (threads_inside)
+		threads_interrupted = 1;
+	pthread_mutex_unlock(&threads_mutex);
+}
+
+/* Returns when threads_expected threads have been in this function at the
+ * same time, or after threads_timeout_ms. */
+static CK_RV impl_GenerateRandom(CK_SESSION_HANDLE hSession, CK_BYTE *pData,
+	CK_ULONG ulLen)
+{
+	int ms, done = 0;
+
+	(void)hSession;
+	memset(pData, 0x55, ulLen);
+	pthread_mutex_lock(&threads_mutex);
+	threads_inside++;
+	if (threads_inside > threads_max_inside)
+		threads_max_inside = threads_inside;
+	pthread_mutex_unlock(&threads_mutex);
+
+	for (ms = 0; ms < threads_timeout_ms && !done; ms++)
+	{
+		usleep(1000);
+		pthread_mutex_lock(&threads_mutex);
+		done = threads_max_inside >= threads_expected;
+		pthread_mutex_unlock(&threads_mutex);
+	}
+
+	pthread_mutex_lock(&threads_mutex);
+	threads_inside--;
+	pthread_mutex_unlock(&threads_mutex);
+	return CKR_OK;
+}
+
+/* Blocks until C_Finalize, and is still running for a while after it. */
+static CK_RV impl_WaitForSlotEvent(CK_FLAGS flags, CK_SLOT_ID *pSlot,
+	void *pReserved)
+{
+	int running = 1;
+
+	(void)pSlot;
+	(void)pReserved;
+	if (flags & CKF_DONT_BLOCK)
+		return CKR_NO_EVENT;
+	while (running)
+	{
+		usleep(1000);
+		pthread_mutex_lock(&threads_mutex);
+		running = initialized;
+		pthread_mutex_unlock(&threads_mutex);
+	}
+	usleep(200000);
+	return CKR_CRYPTOKI_NOT_INITIALIZED;
+}
+
+/* Test hooks */
+void fake_threads_reset(int expected, int timeout_ms)
+{
+	pthread_mutex_lock(&threads_mutex);
+	threads_expected = expected;
+	threads_timeout_ms = timeout_ms;
+	threads_max_inside = 0;
+	threads_interrupted = 0;
+	pthread_mutex_unlock(&threads_mutex);
+}
+
+void fake_threads_get(int *pInside, int *pMaxInside, int *pInterrupted)
+{
+	pthread_mutex_lock(&threads_mutex);
+	*pInside = threads_inside;
+	*pMaxInside = threads_max_inside;
+	*pInterrupted = threads_interrupted;
+	pthread_mutex_unlock(&threads_mutex);
+}
+#endif
+
 static CK_RV impl_Finalize(void *pReserved)
 {
 	(void)pReserved;
+#ifdef FAKE_THREADS
+	threads_check_interrupted();
+#endif
 	if (!initialized)
 		return CKR_CRYPTOKI_NOT_INITIALIZED;
 	initialized = 0;
@@ -171,7 +270,13 @@ static CK_RV impl_OpenSession(CK_SLOT_ID slotID, CK_FLAGS flags,
 		return CKR_SESSION_PARALLEL_NOT_SUPPORTED;
 	if (phSession == NULL)
 		return CKR_ARGUMENTS_BAD;
+#ifdef FAKE_THREADS
+	pthread_mutex_lock(&threads_mutex);
+	*phSession = ++threads_last_session;
+	pthread_mutex_unlock(&threads_mutex);
+#else
 	*phSession = FAKE_SESSION_HANDLE;
+#endif
 	return CKR_OK;
 }
 
@@ -179,13 +284,20 @@ static CK_RV impl_CloseSession(CK_SESSION_HANDLE hSession)
 {
 	if (!initialized)
 		return CKR_CRYPTOKI_NOT_INITIALIZED;
+#ifdef FAKE_THREADS
+	(void)hSession;
+#else
 	if (hSession != FAKE_SESSION_HANDLE)
 		return CKR_SESSION_HANDLE_INVALID;
+#endif
 	return CKR_OK;
 }
 
 static CK_RV impl_CloseAllSessions(CK_SLOT_ID slotID)
 {
+#ifdef FAKE_THREADS
+	threads_check_interrupted();
+#endif
 	if (!initialized)
 		return CKR_CRYPTOKI_NOT_INITIALIZED;
 	if (slotID != FAKE_SLOT_ID)
@@ -1076,6 +1188,10 @@ static void init_lists(void)
 	list_240.C_FindObjectsInit = impl_FindObjectsInit;
 	list_240.C_FindObjects = impl_FindObjects;
 	list_240.C_FindObjectsFinal = impl_FindObjectsFinal;
+#endif
+#ifdef FAKE_THREADS
+	list_240.C_GenerateRandom = impl_GenerateRandom;
+	list_240.C_WaitForSlotEvent = impl_WaitForSlotEvent;
 #endif
 	list_32.C_EncapsulateKey = calls_32_EncapsulateKey;
 	list_32.C_DecapsulateKey = calls_32_DecapsulateKey;

@@ -23,6 +23,7 @@
 CPKCS11Lib::CPKCS11Lib(void):
 m_hLib(0),
 m_pFunc(NULL),
+m_releaseGil(false),
 m_state(std::make_shared<CModuleState>())
 {
 	ResetInterface();
@@ -110,6 +111,15 @@ CK_RV CPKCS11Lib::Load(const char* szLib)
 	LoadInterface();
 
 	rv = Initialize();
+	if (m_releaseGil && CKR_CRYPTOKI_ALREADY_INITIALIZED == rv)
+	{
+		// initialized by someone else: maybe without locking, and its
+		// calls are not known here
+		SYS_dyn_CloseLibrary((void**)&m_hLib);
+		m_pFunc = NULL;
+		ResetInterface();
+		return rv;
+	}
 	if (CKR_OK != rv  && CKR_CRYPTOKI_ALREADY_INITIALIZED != rv)
 		return rv;
 
@@ -148,7 +158,18 @@ void CPKCS11Lib::Duplicate(CPKCS11Lib *ref)
     m_InterfaceVersion = ref->m_InterfaceVersion;
     m_InterfaceFlags = ref->m_InterfaceFlags;
     m_pC_GetInterfaceList = ref->m_pC_GetInterfaceList;
+    m_releaseGil = ref->m_releaseGil;
     m_state = ref->m_state;
+}
+
+void CPKCS11Lib::SetReleaseGil(bool releaseGil)
+{
+	m_releaseGil = releaseGil;
+}
+
+bool CPKCS11Lib::GetReleaseGil() const
+{
+	return m_releaseGil;
 }
 
 CK_RV CPKCS11Lib::GetInterfaceVersion(CK_VERSION* pVersion)

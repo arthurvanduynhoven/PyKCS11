@@ -6,6 +6,10 @@ History
     search on the session failed with CKR_OPERATION_ACTIVE
   - a call without a loaded library, or after unload(), raises
     CKR_CRYPTOKI_NOT_INITIALIZED instead of crashing
+  - PyKCS11Lib.load(): add releaseGil=True to release the Python GIL
+    during the calls to the library, so that threads using different
+    sessions run in parallel. The default is unchanged: the GIL is kept
+  - add the PyKCS11Lib.releaseGil property
 
 1.6.0 - Decembre 2026, Ludovic Rousseau
   - add ML-DSA and SLH-DSA mechanisms with context and hedging

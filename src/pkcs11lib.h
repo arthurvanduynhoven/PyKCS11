@@ -53,6 +53,7 @@ class CPKCS11Lib
 	CK_VERSION m_InterfaceVersion;
 	CK_FLAGS m_InterfaceFlags;
 	CK_C_GetInterfaceList m_pC_GetInterfaceList;
+	bool m_releaseGil;
 
 	// shared by the objects that use the same module
 	std::shared_ptr<CModuleState> m_state;
@@ -68,6 +69,11 @@ public:
 	CK_RV Load(const char* szLib);
 	bool Unload();
 	void Duplicate(CPKCS11Lib *ref);
+
+	// Release the Python GIL during the calls to the module. To be set
+	// before Load(). Duplicate() copies the setting.
+	void SetReleaseGil(bool releaseGil);
+	bool GetReleaseGil() const;
 
 	// version of the 3.x function list, CKR_FUNCTION_NOT_SUPPORTED if none
 	CK_RV GetInterfaceVersion(CK_VERSION* pVersion);
